@@ -2,15 +2,16 @@
 
 hyprlandPlugins.mkHyprlandPlugin {
   pluginName = "hyprglass";
-  version = "0-unstable-2026-10-27";
+  version = "1.3.0";
   inherit hyprland;
 
-  # Pin the compatibility branch for Hyprland 0.56, rather than main.
+  # Pin the compatibility branch for Hyprland 0.57 (hyprglass v1.3.0, the
+  # commit upstream's hyprpm.toml pairs with Hyprland 0.57.2), rather than main.
   src = fetchFromGitHub {
     owner = "hyprnux";
     repo = "hyprglass";
-    rev = "7fc328064c63d9fbaaac8d8204eadf85dcdeae19";
-    hash = "sha256-SOdn2s/oxf5v2VYHVmQvfvRIyyV9kFNvEBpQXkLCb+s=";
+    rev = "11c0dd6a3f8ce7ecfb22471a67931244b24ce367";
+    hash = "sha256-io8Tm/A4i+tY7ayospLF2LNRbu+k1BP/E/YE76xaXEs=";
   };
 
   # Contour layers rebuild their glass outline at most every 33 ms, so the
@@ -22,7 +23,7 @@ hyprlandPlugins.mkHyprlandPlugin {
 
   nativeBuildInputs = [ wayland-scanner ];
   enableParallelBuilding = true;
-  makeFlags = [ "HYPRGLASS_VERSION=7fc3280" ];
+  makeFlags = [ "HYPRGLASS_VERSION=1.3.0" ];
 
   installPhase = ''
     runHook preInstall

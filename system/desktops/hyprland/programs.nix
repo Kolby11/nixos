@@ -24,11 +24,14 @@
     uwsm.waylandCompositors.hyprland = {
       prettyName = "Hyprland";
       comment = "Hyprland compositor managed by UWSM";
-      # UWSM should identify the compositor as Hyprland.  Using the
-      # start-hyprland wrapper here makes it export
-      # XDG_CURRENT_DESKTOP=start-hyprland, which triggers Hyprland's warning
-      # about an externally managed desktop environment.
-      binPath = lib.mkForce "/run/current-system/sw/bin/Hyprland";
+      # UWSM derives XDG_CURRENT_DESKTOP from the binary's basename, so
+      # pointing it at start-hyprland directly yields "start-hyprland", while
+      # pointing it at Hyprland skips the watchdog (and Hyprland warns).
+      # A wrapper *named* Hyprland that execs start-hyprland satisfies both.
+      binPath = lib.mkForce "${pkgs.writeShellScriptBin "Hyprland" ''
+        exec /run/current-system/sw/bin/start-hyprland \
+          --path /run/current-system/sw/bin/Hyprland -- "$@"
+      ''}/bin/Hyprland";
     };
   };
 }
