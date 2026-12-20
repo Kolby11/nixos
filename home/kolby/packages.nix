@@ -77,6 +77,7 @@ in
     (lib.lowPrio wl-clipboard)
     pkgs.gh
     pkgs.jq
+    pkgs.rclone # Google Drive backups (brain backup / brain restore)
 
     # Password manager
     bitwarden-desktop
