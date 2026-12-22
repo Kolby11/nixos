@@ -1,0 +1,11 @@
+# Local-only ports for the Linux development stack.
+services:
+  db:
+    ports: !override
+      - "127.0.0.1:5432:5432"
+  postgrest:
+    ports: !override
+      - "127.0.0.1:3000:3000"
+  backend:
+    ports: !override
+      - "127.0.0.1:8080:8080"

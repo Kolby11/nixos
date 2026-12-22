@@ -23,6 +23,13 @@ in
   };
 
   config = {
+    # Keep Vesktop's desktop ID, URL handler and launch flags across upgrades.
+    xdg.dataFile."applications/vesktop.desktop".source =
+      pkgs.runCommand "vesktop.desktop" { } ''
+        substitute ${pkgs-unstable.vesktop}/share/applications/vesktop.desktop "$out" \
+          --replace-fail 'Icon=vesktop' 'Icon=discord'
+      '';
+
     programs = {
       home-manager.enable = true;
       yazi = {

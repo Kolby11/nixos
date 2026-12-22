@@ -60,6 +60,16 @@ in
     { desktopProfiles.kde.enable = config.local.features.plasmaDesktop; }
     (lib.mkIf cfg.enable {
       services.desktopManager.plasma6.enable = true;
+      # Apps that Plasma bundles but that are not used here. They would also show
+      # up in the other desktops, because system packages are shared.
+      environment.plasma6.excludePackages = with pkgs.kdePackages; [
+        discover
+        elisa
+        kate
+        khelpcenter
+        konsole
+        krdp
+      ];
       services.displayManager.sddm.settings = {
         Wayland.SessionDir = lib.mkForce "${visibleSessions}/share/wayland-sessions";
         X11.SessionDir = lib.mkForce "${visibleSessions}/share/xsessions";

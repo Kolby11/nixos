@@ -78,6 +78,9 @@ in
     pkgs.gh
     pkgs.jq
     pkgs.rclone # Google Drive backups (brain backup / brain restore)
+    age
+    git-lfs
+    goose # PostgreSQL migrations for Embody
 
     # Password manager
     bitwarden-desktop
@@ -182,6 +185,7 @@ in
   ++ lib.optional roblox.studio pkgs-unstable.vinegar
   ++ lib.optional (roblox.studio && roblox.studioMcp) studioMcp
   ++ lib.optional roblox.rojo pkgs-unstable.rojo
+  ++ lib.optional roblox.rojo pkgs-unstable.luau
   ++ lib.optional roblox.luauLsp pkgs-unstable.luau-lsp
   ++ lib.optional roblox.stylua pkgs-unstable.stylua
   ++ lib.optional roblox.selene pkgs-unstable.selene

@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+# Portable NixOS workstation setup. Project sources live under the brain's
+# projects directory; credentials stay in their owner's local encrypted vault.
+set -euo pipefail
+repo=$(dirname "$(readlink -f "$0")")
+projects="${DEV_PROJECTS_ROOT:-$HOME/projects}"
+export PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:/run/current-system/sw/bin:$PATH"
+secrets="$repo/dev-secrets"
+
+require_project() {
+    if [[ ! -d "$projects/$1" ]]; then
+        GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='url.git@github.com:Kolby11/.insteadOf' GIT_CONFIG_VALUE_0='https://github.com/Kolby11/' brain restore --from nixos --no-data
+    fi
+    [[ -d "$projects/$1" ]] || { echo "Missing project: $1" >&2; return 1; }
+}
+
+ensure_tools() {
+    local profile="$HOME/.local/state/development-tools/profile"
+    local -a packages=() links=() requested=()
+    case "$1" in
+        embody) requested=(age goose) ;;
+        hq) requested=(age) ;;
+        roblox) requested=(git-lfs luau) ;;
+    esac
+    for tool in "${requested[@]}"; do
+        if ! command -v "$tool" >/dev/null; then
+            packages+=("nixpkgs#$tool")
+            links+=("$tool")
+            if [[ "$tool" == age ]]; then links+=(age-keygen); fi
+        fi
+    done
+    if ((${#packages[@]})); then
+        mkdir -p "$(dirname "$profile")" "$HOME/.local/bin"
+        nix profile add --profile "$profile" "${packages[@]}"
+        for tool in "${links[@]}"; do
+            if ! command -v "$tool" >/dev/null; then ln -s "$profile/bin/$tool" "$HOME/.local/bin/$tool"; fi
+        done
+    fi
+    mkdir -p "$HOME/.local/bin"
+    for command in setup-dev dev-secrets; do
+        if [[ ! -e "$HOME/.local/bin/$command" && ! -L "$HOME/.local/bin/$command" ]]; then
+            ln -s "$repo/$command" "$HOME/.local/bin/$command"
+        fi
+    done
+}
+
+start_user_service() {
+    local unit="$1" working="$2"
+    shift 2
+    if systemctl --user is-active --quiet "$unit.service"; then return; fi
+    systemctl --user reset-failed "$unit.service" 2>/dev/null || true
+    systemd-run --user --collect --unit="$unit" --working-directory="$working" \
+        --property=Restart=on-failure --property=RestartSec=3s "$@"
+}
+
+register_mcp() {
+    local name="$1"
+    shift
+    if command -v codex >/dev/null && ! codex mcp get "$name" >/dev/null 2>&1; then
+        codex mcp add "$name" -- "$@"
+    fi
+    if command -v claude >/dev/null && ! claude mcp get "$name" >/dev/null 2>&1; then
+        claude mcp add --scope user "$name" -- "$@"
+    fi
+    if command -v agy >/dev/null; then
+        agy mcp add "$name" -- "$@"
+    fi
+    if command -v opencode >/dev/null; then
+        python3 - "$name" "$@" <<'PY_MCP'
+import json, pathlib, sys
+p = pathlib.Path.home() / '.config/opencode/opencode.json'
+p.parent.mkdir(parents=True, exist_ok=True)
+data = json.loads(p.read_text()) if p.exists() else {}
+data.setdefault('mcp', {})[sys.argv[1]] = {'type': 'local', 'command': sys.argv[2:], 'enabled': True}
+p.write_text(json.dumps(data, indent=2) + '\n')
+PY_MCP
+    fi
+}
+
+wait_http() {
+    local url="$1"
+    for _ in {1..120}; do
+        if curl --silent --fail --max-time 2 --output /dev/null "$url"; then return; fi
+        sleep 1
+    done
+    echo "Service did not become ready: $url" >&2
+    return 1
+}
+
+prepare_embody_env() {
+    local project="$1" archive="${DEV_SECRETS_DIR:-$HOME/.config/dev-secrets}/encrypted"
+    if [[ ! -e "$project/.env" && -f "$archive/embody-env.age" ]]; then
+        "$secrets" materialize embody-env "$project/.env"
+    fi
+    if [[ ! -e "$project/web/.env" && -f "$archive/embody-web-env.age" ]]; then
+        "$secrets" materialize embody-web-env "$project/web/.env"
+    fi
+    python3 - "$project" <<'PY'
+import os, pathlib, secrets, sys
+root = pathlib.Path(sys.argv[1])
+for relative in ('.env', 'web/.env'):
+    dest = root / relative
+    if dest.exists():
+        continue
+    sample = dest.with_name('.env.example').read_text()
+    if relative == '.env':
+        password = secrets.token_hex(24)
+        values = {'POSTGRES_PASSWORD': password,
+                  'DATABASE_URL': f'postgres://postgres:{password}@localhost:5432/embody?sslmode=disable',
+                  'JWT_SECRET': secrets.token_urlsafe(48), 'COMFYUI_SECRET_KEY': secrets.token_urlsafe(48),
+                  'LLM_PROVIDER': '', 'ANTHROPIC_API_KEY': '', 'DEEPSEEK_API_KEY': ''}
+        sample = '\n'.join(f'{line.split("=", 1)[0]}={values[line.split("=", 1)[0]]}'
+                           if line.split('=', 1)[0] in values else line for line in sample.splitlines()) + '\n'
+    with os.fdopen(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as stream:
+        stream.write(sample)
+PY
+    chmod 600 "$project/.env" "$project/web/.env"
+    [[ -f "$archive/embody-env.age" ]] || "$secrets" seal embody-env "$project/.env"
+    [[ -f "$archive/embody-web-env.age" ]] || "$secrets" seal embody-web-env "$project/web/.env"
+}
+
+setup_embody() {
+    require_project embody
+    local project="$projects/embody"
+    "$secrets" init
+    prepare_embody_env "$project"
+    mkdir -p "$project/backend/data/"{uploads,poses} "$project/models"
+    setfacl -m "u:10001:rwx,d:u:10001:rwx,d:u:$(id -u):rwx" "$project/backend/data/uploads" "$project/models"
+    local -a compose=(docker compose --project-directory "$project" -f "$project/docker-compose.yml" -f "$repo/development/embody-compose.yml")
+    "${compose[@]}" config --quiet
+    "${compose[@]}" up -d --wait db
+    python3 - "$project" <<'PY'
+import os, pathlib, subprocess, sys
+root = pathlib.Path(sys.argv[1])
+for line in (root / '.env').read_text().splitlines():
+    if line.startswith('DATABASE_URL='):
+        url = line.partition('=')[2].strip().strip('"\'')
+        break
+else:
+    raise SystemExit('DATABASE_URL missing from .env')
+subprocess.run(['goose', '-dir', str(root / 'db/migrations'), 'up'],
+               env={**os.environ, 'GOOSE_DRIVER': 'postgres', 'GOOSE_DBSTRING': url}, check=True)
+PY
+    # Compose builds missing images automatically. Explicit --build is useful
+    # after changing backend code; a repeated setup leaves running services alone.
+    local -a build_args=()
+    if [[ ${1:-} == --build ]]; then build_args+=(--build); fi
+    "${compose[@]}" up -d "${build_args[@]}" --wait db postgrest n8n backend vaultwarden vault-bridge facescore
+    local lock_hash
+    lock_hash=$(sha256sum "$project/web/package-lock.json" | cut -d' ' -f1)
+    if [[ ! -f "$project/web/node_modules/.dev-lock-sha256" ]] || [[ $(<"$project/web/node_modules/.dev-lock-sha256") != "$lock_hash" ]]; then
+        (cd "$project/web" && npm ci --no-audit --no-fund)
+        printf '%s\n' "$lock_hash" > "$project/web/node_modules/.dev-lock-sha256"
+    fi
+    start_user_service embody-web "$project/web" "$(command -v npm)" run dev -- --host 127.0.0.1 --port 5173 --strictPort
+    wait_http http://127.0.0.1:8080/health
+    wait_http http://127.0.0.1:5173/
+    echo 'Embody: http://127.0.0.1:5173'
+}
+
+setup_hq() {
+    require_project hq
+    "$secrets" init
+    local project="$projects/hq" archive="${DEV_SECRETS_DIR:-$HOME/.config/dev-secrets}/encrypted"
+    if [[ ! -e "$project/crm/local.json" && -f "$archive/hq-local.age" ]]; then
+        "$secrets" materialize hq-local "$project/crm/local.json"
+    fi
+    python3 - "$project" "$projects" <<'PY'
+import json, os, pathlib, sys, tomllib
+root, projects = map(pathlib.Path, sys.argv[1:])
+path = root / 'crm/local.json'
+local = json.loads(path.read_text()) if path.exists() else {}
+machine = tomllib.loads((projects / 'brain/_system/machine.toml').read_text()).get('machine', 'desktop')
+local.update(machine=machine, projectsRoot=str(projects))
+local.setdefault('host', '127.0.0.1')
+local.setdefault('port', 4321)
+with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600), 'w') as out:
+    json.dump(local, out, indent=2)
+    out.write('\n')
+path.chmod(0o600)
+PY
+    [[ -f "$archive/hq-local.age" ]] || "$secrets" seal hq-local "$project/crm/local.json"
+    start_user_service hq-crm "$project" "$(command -v node)" "$project/crm/server.js"
+    register_mcp hq node "$project/crm/mcp-stdio.js"
+    local port
+    port=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("port",4321))' "$project/crm/local.json")
+    wait_http "http://127.0.0.1:$port/"
+    echo "HQ dashboard: http://127.0.0.1:$port"
+}
+
+setup_godot() {
+    command -v godot-mono >/dev/null
+    command -v dotnet >/dev/null
+    while IFS= read -r -d '' project; do
+        local root
+        root=$(dirname "$project")
+        local csproj
+        csproj=$(find "$root" -maxdepth 1 -name '*.csproj' -print -quit)
+        godot-mono --headless --editor --path "$root" --import
+        if [[ -n "$csproj" ]]; then dotnet build "$csproj" --nologo; fi
+        printf 'Godot project: %s\n' "$root"
+    done < <(find "$projects" -type d \( -name .git -o -name .godot -o -name node_modules -o -name target -o -name .venv -o -name Packages \) -prune -o -type f -name project.godot -print0)
+}
+
+setup_roblox() {
+    require_project roblox-kit
+    local project="$projects/roblox-kit"
+    local remote
+    remote=$(git -C "$project" remote get-url origin)
+    if [[ "$remote" == https://github.com/Kolby11/* ]]; then
+        git -C "$project" remote set-url origin "git@github.com:${remote#https://github.com/}"
+    fi
+    git -C "$project" lfs install --local
+    git -C "$project" lfs pull
+    python3 - "$projects/game-dev-vault" <<'PY_VAULT'
+import json, pathlib, sys
+p = pathlib.Path.home() / '.claude/uefn-kit.json'
+p.parent.mkdir(parents=True, exist_ok=True)
+data = json.loads(p.read_text()) if p.exists() else {}
+previous = data.get('vault')
+if previous and previous != sys.argv[1] and previous not in data.setdefault('vaults', []):
+    data['vaults'].append(previous)
+data['vault'] = sys.argv[1]
+p.write_text(json.dumps(data, indent=2) + '\n')
+PY_VAULT
+    (cd "$project" && python3 tools/claude-hooks/install_hook.py)
+    for dest in "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/config/skills" "$HOME/.config/opencode/skills"; do
+        mkdir -p "$dest"
+        for skill in "$project/skills"/*; do
+            if [[ -f "$skill/SKILL.md" && ! -e "$dest/$(basename "$skill")" && ! -L "$dest/$(basename "$skill")" ]]; then
+                ln -s "$skill" "$dest/$(basename "$skill")"
+            fi
+        done
+    done
+    register_mcp Roblox_Studio "$HOME/.nix-profile/bin/roblox-studio-mcp"
+    register_mcp studio-knowledge python3 -B "$HOME/.claude/knowledge/server.py"
+    command -v rojo >/dev/null
+    command -v vinegar >/dev/null
+    if ! pgrep -u "$(id -u)" -x vinegar >/dev/null && ! pgrep -u "$(id -u)" -f 'RobloxStudioBeta\.exe' >/dev/null; then
+        systemd-run --user --collect --unit=roblox-studio --same-dir "$(command -v vinegar)"
+    fi
+    local prefix="${XDG_DATA_HOME:-$HOME/.local/share}/vinegar/prefixes/studio/drive_c/users/$USER"
+    for _ in {1..120}; do
+        [[ -d "$prefix" ]] && break
+        sleep 1
+    done
+    python3 "$repo/development/install-rojo-plugin.py"
+    for game in "$project/games"/*; do
+        [[ -f "$game/default.project.json" ]] || continue
+        (cd "$game" && mkdir -p build && rojo build -o "build/$(basename "$game").rbxlx")
+    done
+    echo 'Roblox Studio: Vinegar (sign in to your Roblox account in Studio when prompted).'
+}
+
+case "${1:-all}" in
+    -h|--help) echo 'Usage: setup-dev {all|embody [--build]|hq|godot|roblox}'; exit 0 ;;
+    all|embody|hq|godot|roblox) ;;
+    *) echo 'Usage: setup-dev {all|embody [--build]|hq|godot|roblox}' >&2; exit 2 ;;
+esac
+case "${1:-all}" in
+    all)
+        failed=0
+        for component in hq godot roblox embody; do
+            if ! "$repo/setup-dev" "$component"; then
+                echo "Setup failed: $component" >&2
+                failed=1
+            fi
+        done
+        exit "$failed"
+        ;;
+    *)
+        component="$1"
+        shift
+        if [[ $# -gt 0 && ! ( "$component" == embody && $# == 1 && "$1" == --build ) ]]; then exit 2; fi
+        ensure_tools "$component"
+        "setup_$component" "$@"
+        ;;
+esac
